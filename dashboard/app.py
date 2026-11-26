@@ -1,10 +1,14 @@
-"""Dashboard SELA versi dasar: login satu password, kartu per node, daya total, saldo.
+"""Dashboard SELA: login satu password, kartu per node, daya total, saldo.
 
 Semua data dari GET /state di backend. Konfigurasi lewat environment variable:
   SELA_API_URL, SELA_API_KEY, DASHBOARD_PASSWORD
+
+Tampilan: tema ada di style.css dan .streamlit/config.toml. Logika data tidak diubah.
 """
 import hmac
 import os
+from html import escape as esc
+from pathlib import Path
 from typing import Optional, Tuple
 
 import requests
@@ -34,7 +38,23 @@ NODE_LABELS = {
     "sela-node-b": "Node B (20 W)",
 }
 
-st.set_page_config(page_title="SELA Dashboard", page_icon="💡", layout="wide")
+st.set_page_config(page_title="SELA Dashboard", page_icon="💡", layout="wide", initial_sidebar_state="expanded")
+
+
+def inject_css() -> None:
+    css = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
+    st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+
+
+def html(markup: str) -> None:
+    """Render HTML. Markup harus satu blok tanpa baris kosong/indentasi agar tidak jadi code block."""
+    st.markdown(markup, unsafe_allow_html=True)
+
+
+def brand_header() -> None:
+    html('<div class="brand"><div class="brand-mark">💡</div><div>'
+         '<div class="brand-name">SELA</div>'
+         '<div class="brand-sub">Smart Energy Light Automation</div></div></div>')
 
 
 # ---------- Login ----------
@@ -47,16 +67,19 @@ def check_login() -> bool:
         st.error("DASHBOARD_PASSWORD belum diisi di environment. Dashboard tidak bisa dibuka.")
         return False
 
-    st.title("SELA Dashboard")
-    with st.form("login"):
-        pw = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Masuk")
-    if submitted:
-        if hmac.compare_digest(pw.encode(), PASSWORD.encode()):
-            st.session_state["authed"] = True
-            st.rerun()
-        else:
-            st.error("Password salah")
+    _, mid, _ = st.columns([1, 1.3, 1])
+    with mid:
+        st.write("")
+        brand_header()
+        with st.form("login"):
+            pw = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Masuk")
+        if submitted:
+            if hmac.compare_digest(pw.encode(), PASSWORD.encode()):
+                st.session_state["authed"] = True
+                st.rerun()
+            else:
+                st.error("Password salah")
     return False
 
 
@@ -99,25 +122,9 @@ def post_topup(amount_wh: float) -> Tuple[Optional[dict], Optional[str]]:
 
 # ---------- Format ----------
 
-def fmt(value: Optional[float], unit: str, digits: int = 1) -> str:
-    """Angka dengan satuan, atau '—' bila kosong."""
-    return "—" if value is None else f"{value:.{digits}f} {unit}".rstrip()
-
-
-def fmt_w(value: Optional[float]) -> str:
-    return fmt(value, "W")
-
-
-def measurements_caption(m: dict) -> str:
-    """Ringkasan V, A, PF, Hz, register energi. Field yang kosong ditampilkan '—'."""
-    parts = [
-        fmt(m.get("voltage"), "V"),
-        fmt(m.get("current"), "A", 3),
-        "PF " + fmt(m.get("pf"), "", 2),
-        fmt(m.get("freq"), "Hz"),
-        "register energi " + fmt(m.get("energy_wh"), "Wh", 0),
-    ]
-    return " · ".join(parts)
+def num(value: Optional[float], digits: int = 1) -> str:
+    """Angka tanpa satuan, atau '—' bila kosong."""
+    return "—" if value is None else f"{value:.{digits}f}"
 
 
 def cutoff_caption(c: Optional[dict]) -> Optional[Tuple[str, str]]:
@@ -137,57 +144,86 @@ def cutoff_caption(c: Optional[dict]) -> Optional[Tuple[str, str]]:
 
 # ---------- Tampilan ----------
 
-def connection_status(d: dict) -> str:
+def connection_pill(d: dict) -> str:
     if d["age_s"] is None:
-        return "🔴 **Belum pernah mengirim data**"
+        return '<span class="pill down">🔴 Belum pernah mengirim data</span>'
     if d["online"]:
-        return f"🟢 **Online** · data {d['age_s']:.0f} detik lalu"
-    return f"🔴 **Offline** · data terakhir {d['age_s']:.0f} detik lalu"
+        return f'<span class="pill up">🟢 Online · data {d["age_s"]:.0f} detik lalu</span>'
+    return f'<span class="pill down">🔴 Offline · data terakhir {d["age_s"]:.0f} detik lalu</span>'
 
 
-def lamp_status(relay_on: Optional[bool]) -> str:
+def lamp_block(relay_on: Optional[bool]) -> str:
     if relay_on is None:
-        return "tidak diketahui"
-    return "💡 ON" if relay_on else "⚫ OFF"
+        val = '<div class="lamp-val unk">tidak diketahui</div>'
+    else:
+        val = f'<div class="lamp-val">{"ON" if relay_on else "OFF"}</div>'
+    return f'<div class="lamp"><div class="bulb">💡</div><div><div class="lbl">Lampu</div>{val}</div></div>'
 
 
-def node_card(d: dict, lockout: bool = False) -> None:
-    label = NODE_LABELS.get(d["device_id"], d["device_id"])
-    with st.container(border=True):
-        st.subheader(label)
-        st.markdown(connection_status(d))
+def node_card_html(d: dict, lockout: bool = False) -> str:
+    label = esc(NODE_LABELS.get(d["device_id"], d["device_id"]))
+    state_cls = "is-on" if d["relay_on"] else ("is-offline" if not d["online"] else "is-off")
 
-        c1, c2 = st.columns(2)
-        c1.metric("Lampu", lamp_status(d["relay_on"]))
-        c2.metric("Daya", fmt_w(d["power_w"]) if d["online"] else "—")
+    power = num(d["power_w"]) if d["online"] else "—"
+    power_html = f'{power}<small>W</small>' if power != "—" else "—"
 
-        m = d.get("measurements")
-        if d["online"] and d["sensor_ok"] and m:
-            st.caption(measurements_caption(m))
-        st.caption(f"Energi terpakai: {d.get('consumed_wh', 0.0):.3f} Wh")
-        if d["sensor_ok"] is False:
-            st.caption("⚠️ Sensor gagal dibaca, daya tidak dihitung")
+    parts = [
+        f'<div class="node {state_cls}">',
+        f'<div class="node-head"><div class="node-name">{label}</div>{connection_pill(d)}</div>',
+        f'<div class="node-main">{lamp_block(d["relay_on"])}',
+        f'<div><div class="lbl">Daya</div><div class="power-val">{power_html}</div></div></div>',
+    ]
 
-        if lockout:   # status cut-off hanya relevan selama lockout aktif
-            cut = cutoff_caption(d.get("cutoff"))
-            if cut:
-                (st.warning if cut[0] in ("failed", "timeout") else st.caption)(f"Cut-off: {cut[1]}")
+    m = d.get("measurements")
+    if d["online"] and d["sensor_ok"] and m:
+        tiles = [(num(m.get("voltage")), "V"), (num(m.get("current"), 3), "A"),
+                 (num(m.get("pf"), 2), "PF"), (num(m.get("freq")), "Hz")]
+        parts.append('<div class="meas">' + "".join(f'<div class="tile"><b>{v}</b><span>{u}</span></div>'
+                                                    for v, u in tiles) + '</div>')
+        parts.append(f'<div class="note">register energi {num(m.get("energy_wh"), 0)} Wh</div>')
+
+    parts.append(f'<div class="note strong">Energi terpakai: {d.get("consumed_wh", 0.0):.3f} Wh</div>')
+
+    if d["sensor_ok"] is False:
+        parts.append('<div class="chip bad">⚠️ Sensor gagal dibaca, daya tidak dihitung</div>')
+
+    if lockout:   # status cut-off hanya relevan selama lockout aktif
+        cut = cutoff_caption(d.get("cutoff"))
+        if cut:
+            bad = " bad" if cut[0] in ("failed", "timeout") else ""
+            parts.append(f'<div class="chip{bad}">Cut-off: {esc(cut[1])}</div>')
+
+    parts.append('</div>')
+    return "".join(parts)
 
 
-def balance_section(state: dict) -> None:
+def balance_html(state: dict) -> str:
     ref = state["reference_wh"] or 0
     bal = state["balance_wh"]
     ratio = max(0.0, min(1.0, bal / ref)) if ref > 0 else 0.0
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Saldo", f"{bal:.3f} Wh")
-    c2.metric("Energi terpakai", f"{state.get('consumed_wh', 0.0):.3f} Wh")
-    c3.metric("Daya total", fmt_w(state["total_power_w"]))
-    c4.metric("Kuota acuan", f"{ref:.2f} Wh")
-    st.progress(ratio, text=f"Sisa {ratio * 100:.0f}% dari kuota acuan")
+    if state["lockout"]:
+        tone = "lock"
+    elif ref > 0 and ratio <= LOW_BALANCE_RATIO:
+        tone = "low"
+    else:
+        tone = "ok"
 
-    if not state["lockout"] and ref > 0 and ratio <= LOW_BALANCE_RATIO:
-        st.warning("Saldo rendah (≤ 20% kuota acuan).")
+    deg = ratio * 360
+    ring_bg = f"conic-gradient(var(--c) 0deg {deg:.1f}deg, rgba(255,255,255,.09) {deg:.1f}deg 360deg)"
+    stats = [("Energi terpakai", f'{state.get("consumed_wh", 0.0):.3f}<small>Wh</small>'),
+             ("Daya total", f'{num(state["total_power_w"])}<small>W</small>' if state["total_power_w"] is not None else "—"),
+             ("Kuota acuan", f"{ref:.2f}<small>Wh</small>")]
+    return (
+        f'<div class="hero {tone}">'
+        f'<div class="ring" style="background:{ring_bg}"><div class="ring-in">'
+        f'<div class="ring-lbl">Saldo</div><div class="ring-val">{bal:.3f}</div><div class="ring-unit">Wh</div>'
+        f'</div></div>'
+        f'<div class="hero-body"><div class="hero-title">Sisa {ratio * 100:.0f}% dari kuota acuan</div>'
+        f'<div class="stats">' + "".join(
+            f'<div class="stat"><div class="stat-lbl">{k}</div><div class="stat-val">{v}</div></div>'
+            for k, v in stats) + '</div></div></div>'
+    )
 
 
 @st.fragment(run_every=REFRESH_S)
@@ -198,25 +234,30 @@ def live_view() -> None:
         return
 
     if state["lockout"]:
-        st.error("🔒 LOCKOUT aktif: saldo habis, ON ditolak sampai top-up.")
+        html('<div class="band lock">🔒 LOCKOUT aktif: saldo habis, ON ditolak sampai top-up.</div>')
     if state["partial"]:
-        st.warning("Data parsial: ada node offline atau belum mengirim data. Daya total hanya dari node yang online.")
+        html('<div class="band warn">Data parsial: ada node offline atau belum mengirim data. '
+             'Daya total hanya dari node yang online.</div>')
 
-    balance_section(state)
+    ref = state["reference_wh"] or 0
+    ratio = max(0.0, min(1.0, state["balance_wh"] / ref)) if ref > 0 else 0.0
+    if not state["lockout"] and ref > 0 and ratio <= LOW_BALANCE_RATIO:
+        html('<div class="band warn">Saldo rendah (≤ 20% kuota acuan).</div>')
 
-    devices = state["devices"]
-    for col, d in zip(st.columns(max(1, len(devices))), devices):
-        with col:
-            node_card(d, state["lockout"])
+    html(balance_html(state))
+    html('<div class="nodes">' + "".join(node_card_html(d, state["lockout"]) for d in state["devices"]) + '</div>')
 
+    foot = []
     if state["overshoot_wh"]:
-        st.caption(f"Overshoot tercatat: {state['overshoot_wh']:.4f} Wh")
-    st.caption(f"Diperbarui tiap {REFRESH_S} detik · backend {API_URL}")
+        foot.append(f'Overshoot tercatat: {state["overshoot_wh"]:.4f} Wh')
+    foot.append(f"Diperbarui tiap {REFRESH_S} detik · backend {esc(API_URL)}")
+    html('<div class="foot">' + "<br>".join(foot) + '</div>')
 
 
 def topup_panel() -> None:
     """Form top-up di sidebar (di luar fragment, supaya tidak ikut ter-refresh tiap 5 detik)."""
     with st.sidebar:
+        html('<div class="side-brand"><i>💡</i>SELA</div>')
         st.subheader("Top-up saldo")
         with st.form("topup_form"):
             amount = st.number_input("Jumlah (Wh)", min_value=0.1, max_value=TOPUP_MAX_WH,
@@ -232,10 +273,11 @@ def topup_panel() -> None:
 
 
 def main() -> None:
+    inject_css()
     if not check_login():
         return
     topup_panel()
-    st.title("💡 SELA — Smart Energy Light Automation")
+    brand_header()
     live_view()
 
 

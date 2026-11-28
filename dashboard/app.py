@@ -1,6 +1,6 @@
 """Dashboard SELA: login satu password, kartu per node, daya total, saldo.
 
-Semua data dari GET /state di backend. Konfigurasi lewat environment variable:
+Data dari GET /state dan GET /predictions di backend. Konfigurasi lewat environment variable:
   SELA_API_URL, SELA_API_KEY, DASHBOARD_PASSWORD
 
 Tampilan: tema ada di style.css dan .streamlit/config.toml. Logika data tidak diubah.
@@ -11,6 +11,7 @@ from html import escape as esc
 from pathlib import Path
 from typing import Optional, Tuple
 
+import pandas as pd
 import requests
 import streamlit as st
 
@@ -20,6 +21,18 @@ PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 REFRESH_S = 5
 REQUEST_TIMEOUT_S = 5
 LOW_BALANCE_RATIO = 0.2  # peringatan saldo rendah di 20% kuota acuan
+
+PRED_CHART_H = 60      # horizon (detik) yang digambar di grafik prediksi vs aktual
+PRED_LOG_MAX = 240     # jumlah titik log di sesi (sekitar 20 menit pada refresh 5 detik)
+PRED_BUCKET_S = 5
+
+PRED_REASONS = {
+    "model_tidak_ada": "file model belum ada di server",
+    "model_tidak_valid": "file model rusak atau beda versi library",
+    "node_offline": "ada node yang offline",
+    "data_kurang": "riwayat telemetri belum cukup",
+    "sensor_gagal": "sensor PZEM gagal baca",
+}
 
 TOPUP_DEFAULT_WH = 5.0
 TOPUP_MAX_WH = 50.0
@@ -101,6 +114,22 @@ def fetch_state() -> Tuple[Optional[dict], Optional[str]]:
         return r.json(), None
     except ValueError:
         return None, "Balasan backend bukan JSON"
+
+
+def fetch_predictions() -> Tuple[Optional[dict], Optional[str]]:
+    """Return (prediksi, error). Backend selalu HTTP 200, status ok atau belum_siap ada di badan JSON."""
+    if not API_KEY:
+        return None, "SELA_API_KEY belum diisi di environment dashboard."
+    try:
+        r = requests.get(f"{API_URL}/predictions", headers={"X-API-Key": API_KEY}, timeout=REQUEST_TIMEOUT_S)
+    except requests.RequestException as e:
+        return None, f"Prediksi tidak terjangkau: {type(e).__name__}"
+    if r.status_code != 200:
+        return None, f"Prediksi membalas HTTP {r.status_code}"
+    try:
+        return r.json(), None
+    except ValueError:
+        return None, "Balasan prediksi bukan JSON"
 
 
 def post_topup(amount_wh: float) -> Tuple[Optional[dict], Optional[str]]:
@@ -226,6 +255,78 @@ def balance_html(state: dict) -> str:
     )
 
 
+def depletion_text(minutes: Optional[float], capped: bool, cap_min: float) -> str:
+    if minutes is None:
+        return "—"
+    return f"> {cap_min:g} menit" if capped else f"{minutes:.1f} menit"
+
+
+def log_prediction(p: dict) -> dict:
+    """Simpan daya aktual dan prediksi horizon PRED_CHART_H ke log sesi, lalu kembalikan log."""
+    log = st.session_state.setdefault("pred_log", {"actual": [], "rf": [], "base": []})
+    ts = p.get("server_ts")
+    cur = (p.get("current") or {}).get("total_power_w")
+    if ts is None or cur is None:
+        return log
+    log["actual"].append((ts, cur))
+    for item in p.get("predictions", []):
+        if item.get("horizon_s") == PRED_CHART_H:
+            log["rf"].append((ts + PRED_CHART_H, item["rf_w"]))
+            log["base"].append((ts + PRED_CHART_H, item["baseline_w"]))
+    for k in log:
+        del log[k][:-PRED_LOG_MAX]
+    return log
+
+
+def prediction_chart(log: dict) -> None:
+    """Garis aktual dan prediksi diletakkan di waktu TARGET prediksi, jadi bisa dibandingkan langsung."""
+    series = {}
+    for name, key in (("Aktual", "actual"), (f"Prediksi RF ({PRED_CHART_H} dtk)", "rf"),
+                      (f"Baseline daya terakhir ({PRED_CHART_H} dtk)", "base")):
+        bucket = {}
+        for t, w in log[key]:
+            bucket[round(t / PRED_BUCKET_S) * PRED_BUCKET_S] = w
+        series[name] = pd.Series(bucket, dtype=float)
+    df = pd.DataFrame(series).sort_index()
+    if len(df) < 3:
+        st.caption("Grafik muncul setelah beberapa menit data terkumpul.")
+        return
+    df.index = pd.to_datetime(df.index, unit="s", utc=True).tz_convert("Asia/Jakarta")
+    df = df.interpolate(limit_area="inside")
+    st.line_chart(df, height=260)
+    st.caption(f"Daya total (W). Garis prediksi digeser ke waktu targetnya ({PRED_CHART_H} detik setelah dibuat), "
+               "jadi saling menimpa dengan aktual hanya setelah sekitar satu menit data. "
+               "Log hanya ada selama halaman ini terbuka.")
+
+
+def prediction_view() -> None:
+    p, err = fetch_predictions()
+    if err:
+        html(f'<div class="band warn">Prediksi tidak tersedia: {esc(err)}</div>')
+        return
+    if p.get("status") != "ok":
+        alasan = PRED_REASONS.get(p.get("reason"), p.get("reason") or "tidak diketahui")
+        html(f'<div class="band warn">Model prediksi belum siap: {esc(alasan)}.</div>')
+        return
+
+    st.subheader("Prediksi daya total")
+    cols = st.columns(len(p["predictions"]))
+    for col, item in zip(cols, p["predictions"]):
+        col.metric(f'{item["horizon_s"]} detik', f'{item["rf_w"]:.1f} W')
+        col.caption(f'Baseline {item["baseline_w"]:.1f} W')
+
+    d = p.get("depletion") or {}
+    cap = d.get("cap_min", 15)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Estimasi saldo habis (RF)", depletion_text(d.get("rf_min"), d.get("rf_capped", False), cap))
+    c2.metric("Estimasi saldo habis (sederhana)", depletion_text(d.get("baseline_min"), d.get("baseline_capped", False), cap))
+    c3.metric("Rata rata daya prediksi RF", f'{d.get("rf_mean_power_w", 0):.1f} W')
+    st.caption(f"Batas estimasi {cap:g} menit. Tanda > berarti saldo diperkirakan bertahan lebih lama dari batas itu. "
+               "Prediksi RF belum tentu lebih akurat dari baseline untuk horizon pendek, lihat evaluasi di laporan.")
+
+    prediction_chart(log_prediction(p))
+
+
 @st.fragment(run_every=REFRESH_S)
 def live_view() -> None:
     state, err = fetch_state()
@@ -246,6 +347,8 @@ def live_view() -> None:
 
     html(balance_html(state))
     html('<div class="nodes">' + "".join(node_card_html(d, state["lockout"]) for d in state["devices"]) + '</div>')
+
+    prediction_view()
 
     foot = []
     if state["overshoot_wh"]:

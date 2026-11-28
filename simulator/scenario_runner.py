@@ -39,6 +39,8 @@ from sim import NODES, Api, profile_probs  # noqa: E402  profil jam dan klien ba
 
 ROOT = Path(__file__).resolve().parent.parent
 SESSIONS_DIR = ROOT / "ml" / "data" / "sessions"
+# Sinric membalas 403 untuk User-Agent bawaan urllib (terbukti 26 Nov), jadi meniru curl seperti sinric_probe.py
+USER_AGENT = "curl/8.7.1"
 CONDITIONS = {(False, False): "0 W", (True, False): "10 W", (False, True): "20 W", (True, True): "30 W"}
 
 
@@ -108,7 +110,8 @@ class Sinric:
         for i in range(tries):
             req = urllib.request.Request(f"{self.base}/api/v1/devices/{self.ids[node]}/action", data=body,
                                          method="POST", headers={"X-SINRIC-API-KEY": self.key,
-                                                                 "Content-Type": "application/json"})
+                                                                 "Content-Type": "application/json",
+                                                                 "User-Agent": USER_AGENT})
             try:
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     data = json.loads(resp.read() or b"{}")

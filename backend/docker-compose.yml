@@ -7,6 +7,7 @@ services:
       - .env
     environment:
       SELA_DB_PATH: /data/sela.db
+      SELA_MODEL_PATH: /data/model_rf_total.joblib
     volumes:
       - ./data:/data
     restart: unless-stopped

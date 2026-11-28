@@ -5,10 +5,10 @@ import time
 from contextlib import asynccontextmanager, suppress
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from . import commands, service
+from . import commands, predict, service
 from .db import connect, db_path, init_db, tx
 from .sinric_client import make_dispatcher_from_env
 
@@ -36,6 +36,9 @@ async def lifespan(app: FastAPI):
     if not os.environ.get("SELA_API_KEY"):
         raise RuntimeError("SELA_API_KEY belum diisi. Salin .env.example jadi .env")
     init_db(db_path(), initial_balance(), now())
+    app.state.model_store = predict.ModelStore(predict.model_path())
+    payload, (reason, detail) = app.state.model_store.get()
+    print(f"[predict] model siap: {payload['variant']}" if payload else f"[predict] model belum siap: {detail}", flush=True)
     task = None
     tick_s = float(os.environ.get("SELA_CMD_TICK_S", "1"))
     if tick_s > 0:
@@ -135,5 +138,14 @@ def get_alerts(since: float = 0.0, limit: int = Query(default=100, ge=1, le=1000
     conn = connect(db_path())
     try:
         return service.get_alerts(conn, since, limit)
+    finally:
+        conn.close()
+
+
+@app.get("/predictions")
+def get_predictions(request: Request, _: None = Depends(require_key)):
+    conn = connect(db_path())
+    try:
+        return predict.get_predictions(conn, now(), request.app.state.model_store)
     finally:
         conn.close()

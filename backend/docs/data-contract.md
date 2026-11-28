@@ -60,7 +60,37 @@ ESP32 wajib membaca `lockout`. Bila `true`, tolak perintah ON baru secara lokal.
 | `POST /topup`       | `{"amount_wh": 5}`: saldo bertambah, lockout lepas, lampu tetap OFF                                                 |
 | `POST /admin/reset` | `{"balance_wh": 5}`: untuk pengembangan dan demo, mengembalikan saldo dan menghapus status node                     |
 | `GET /alerts`       | Peringatan terbaru dulu. Opsional `?since=<epoch server>&limit=N`                                                   |
+| `GET /predictions`  | Prediksi daya total dan waktu saldo habis dari model ML. Selalu HTTP 200; `status` `ok` atau `belum_siap` (lihat bawah)  |
 | `GET /health`       | Cek hidup, tanpa API key                                                                                            |
+
+### `GET /predictions`
+
+Butuh API key. Model Random Forest tanpa fitur waktu, dilatih di laptop (`ml/train_eval.py --save-model`), dimuat dari
+`SELA_MODEL_PATH`. File model yang diganti dimuat ulang otomatis pada permintaan berikutnya.
+
+`status` = `belum_siap` dengan `reason`: `model_tidak_ada`, `model_tidak_valid`, `node_offline`, `data_kurang` (riwayat
+kurang dari 60 detik atau ada data hilang), `sensor_gagal` (ada `sensor_ok=false` dalam 60 detik terakhir). `detail` berisi
+penjelasan. Dashboard menampilkan banner "model belum siap" untuk status ini.
+
+`status` = `ok`:
+
+```json
+{
+  "status": "ok", "source": "real",
+  "model": {"variant": "rf_total", "trained_on": "real", "cap_min": 15.0, "horizons_s": [5, 30, 60, 180]},
+  "current": {"total_power_w": 19.3, "node_a_w": 0.0, "node_b_w": 19.3, "relay_a": false, "relay_b": true, "history_steps": 133},
+  "predictions": [{"horizon_s": 30, "rf_w": 19.959, "baseline_w": 19.3}],
+  "depletion": {"balance_wh": 2.1, "cap_min": 15.0, "rf_mean_power_w": 14.9, "rf_min": 8.45, "baseline_min": 6.52,
+                "rf_capped": false, "baseline_capped": false},
+  "warnings": []
+}
+```
+
+- `baseline_w` adalah daya total terakhir. Pada horizon 5 sampai 60 detik baseline ini lebih akurat daripada model
+  (hasil evaluasi di ml/results), jadi tampilkan keduanya dan jangan sembunyikan baseline.
+- `rf_min` dan `baseline_min` = saldo dibagi daya rata rata prediksi, dipotong di `cap_min` (`*_capped` true berarti
+  "lebih dari `cap_min` menit"). `cap_min` mengikuti model, bukan konfigurasi server.
+- `warnings` terisi bila `source` data berbeda dari `trained_on`.
 
 ## Tabel database (SQLite)
 

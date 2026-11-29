@@ -1,16 +1,17 @@
-"""Dashboard SELA: login satu password, kartu per node, daya total, saldo.
+"""Dashboard SELA: status listrik prabayar dalam bahasa sehari hari.
 
 Data dari GET /state dan GET /predictions di backend. Konfigurasi lewat environment variable:
   SELA_API_URL, SELA_API_KEY, DASHBOARD_PASSWORD
-
-Tampilan: tema ada di style.css dan .streamlit/config.toml. Logika data tidak diubah.
+Tema: .streamlit/config.toml dan style.css.
 """
 import hmac
 import os
+import time
 from html import escape as esc
 from pathlib import Path
 from typing import Optional, Tuple
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -20,38 +21,40 @@ API_KEY = os.environ.get("SELA_API_KEY", "")
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 REFRESH_S = 5
 REQUEST_TIMEOUT_S = 5
-LOW_BALANCE_RATIO = 0.2  # peringatan saldo rendah di 20% kuota acuan
 
-PRED_CHART_H = 60      # horizon (detik) yang digambar di grafik prediksi vs aktual
-PRED_LOG_MAX = 240     # jumlah titik log di sesi (sekitar 20 menit pada refresh 5 detik)
-PRED_BUCKET_S = 5
-
-PRED_REASONS = {
-    "model_tidak_ada": "file model belum ada di server",
-    "model_tidak_valid": "file model rusak atau beda versi library",
-    "node_offline": "ada node yang offline",
-    "data_kurang": "riwayat telemetri belum cukup",
-    "sensor_gagal": "sensor PZEM gagal baca",
-}
+SAFE_MIN = 15.0      # estimasi di atas ini dianggap aman
+URGENT_MIN = 5.0     # di bawah ini peringatan "hampir habis"
+POWER_LOG_MAX = 120  # sekitar 10 menit pada refresh 5 detik
+PRED_CHART_H = 60
+PRED_LOG_MAX = 240
+BUCKET_S = 5
+IDLE_W = 0.5
 
 TOPUP_DEFAULT_WH = 5.0
 TOPUP_MAX_WH = 50.0
 
 CUTOFF_LABELS = {
-    "requested": "⏳ Cut-off diminta",
-    "sent": "📤 OFF terkirim, menunggu node",
-    "acknowledged": "📥 Node merespons, menunggu relay OFF",
-    "confirmed": "✅ OFF terkonfirmasi",
-    "failed": "❌ Cut-off gagal dikirim",
-    "timeout": "⏱️ Timeout, relay belum terkonfirmasi OFF",
+    "requested": "Perintah matikan diminta",
+    "sent": "Perintah mati terkirim, menunggu node",
+    "acknowledged": "Node merespons, menunggu relay mati",
+    "confirmed": "Lampu terkonfirmasi mati",
+    "failed": "Perintah matikan gagal dikirim",
+    "timeout": "Waktu habis, relay belum terkonfirmasi mati",
 }
 
 NODE_LABELS = {
-    "sela-node-a": "Node A (10 W)",
-    "sela-node-b": "Node B (20 W)",
+    "sela-node-a": "Lampu A (10 W)",
+    "sela-node-b": "Lampu B (20 W)",
 }
 
-st.set_page_config(page_title="SELA Dashboard", page_icon="💡", layout="wide", initial_sidebar_state="expanded")
+# Hasil uji offline pada data sesi s3 (saldo 2 Wh, batas 15 menit). Perbarui bila model dilatih ulang.
+EVAL_ROWS = [
+    ("Estimasi saldo habis (rata rata meleset, menit)", "2,27", "4,17"),
+    ("Tebakan daya 60 detik ke depan (rata rata meleset, W)", "5,16", "3,99"),
+    ("Tebakan daya 180 detik ke depan (rata rata meleset, W)", "8,08", "8,82"),
+]
+
+st.set_page_config(page_title="SELA", page_icon=None, layout="wide", initial_sidebar_state="expanded")
 
 
 def inject_css() -> None:
@@ -60,14 +63,13 @@ def inject_css() -> None:
 
 
 def html(markup: str) -> None:
-    """Render HTML. Markup harus satu blok tanpa baris kosong/indentasi agar tidak jadi code block."""
+    """Render HTML. Markup harus satu blok tanpa baris kosong agar tidak jadi code block."""
     st.markdown(markup, unsafe_allow_html=True)
 
 
 def brand_header() -> None:
-    html('<div class="brand"><div class="brand-mark">💡</div><div>'
-         '<div class="brand-name">SELA</div>'
-         '<div class="brand-sub">Smart Energy Light Automation</div></div></div>')
+    html('<div class="brand"><div class="brand-name">SELA</div>'
+         '<div class="brand-sub">Pemantau listrik prabayar</div></div>')
 
 
 # ---------- Login ----------
@@ -98,12 +100,11 @@ def check_login() -> bool:
 
 # ---------- Data ----------
 
-def fetch_state() -> Tuple[Optional[dict], Optional[str]]:
-    """Return (state, error). Salah satunya selalu None."""
+def _get(path: str) -> Tuple[Optional[dict], Optional[str]]:
     if not API_KEY:
         return None, "SELA_API_KEY belum diisi di environment dashboard."
     try:
-        r = requests.get(f"{API_URL}/state", headers={"X-API-Key": API_KEY}, timeout=REQUEST_TIMEOUT_S)
+        r = requests.get(f"{API_URL}{path}", headers={"X-API-Key": API_KEY}, timeout=REQUEST_TIMEOUT_S)
     except requests.RequestException as e:
         return None, f"Backend tidak terjangkau ({API_URL}): {type(e).__name__}"
     if r.status_code == 401:
@@ -116,20 +117,12 @@ def fetch_state() -> Tuple[Optional[dict], Optional[str]]:
         return None, "Balasan backend bukan JSON"
 
 
+def fetch_state() -> Tuple[Optional[dict], Optional[str]]:
+    return _get("/state")
+
+
 def fetch_predictions() -> Tuple[Optional[dict], Optional[str]]:
-    """Return (prediksi, error). Backend selalu HTTP 200, status ok atau belum_siap ada di badan JSON."""
-    if not API_KEY:
-        return None, "SELA_API_KEY belum diisi di environment dashboard."
-    try:
-        r = requests.get(f"{API_URL}/predictions", headers={"X-API-Key": API_KEY}, timeout=REQUEST_TIMEOUT_S)
-    except requests.RequestException as e:
-        return None, f"Prediksi tidak terjangkau: {type(e).__name__}"
-    if r.status_code != 200:
-        return None, f"Prediksi membalas HTTP {r.status_code}"
-    try:
-        return r.json(), None
-    except ValueError:
-        return None, "Balasan prediksi bukan JSON"
+    return _get("/predictions")
 
 
 def post_topup(amount_wh: float) -> Tuple[Optional[dict], Optional[str]]:
@@ -149,15 +142,48 @@ def post_topup(amount_wh: float) -> Tuple[Optional[dict], Optional[str]]:
         return None, "Balasan backend bukan JSON"
 
 
-# ---------- Format ----------
+# ---------- Logika status ----------
+
+def estimate_minutes(state: dict, pred: Optional[dict]) -> Optional[float]:
+    """Sisa waktu (menit). Pakai yang terpendek dari estimasi RF dan estimasi sederhana (lebih aman).
+    Bila prediksi belum siap, hitung saldo dibagi daya sekarang."""
+    if pred and pred.get("status") == "ok":
+        d = pred.get("depletion") or {}
+        vals = [v for v in (d.get("rf_min"), d.get("baseline_min")) if v is not None]
+        if vals:
+            return min(vals)
+    power = state.get("total_power_w")
+    if power and power > IDLE_W:
+        return state["balance_wh"] / power * 60
+    return None
+
+
+def status_info(state: dict, pred: Optional[dict]) -> Tuple[str, str, str]:
+    """(nada, kalimat status, teks sisa waktu)."""
+    if state["lockout"]:
+        return ("lock", "Saldo habis, lampu dimatikan otomatis. Lakukan top-up untuk menyalakan lagi.", "habis")
+    if not any(d["relay_on"] for d in state["devices"]):
+        return ("idle", "Semua lampu mati, tidak ada pemakaian.", "tidak ada pemakaian")
+    m = estimate_minutes(state, pred)
+    if m is None:
+        return ("idle", "Lampu menyala. Estimasi sisa waktu belum tersedia.", "belum tersedia")
+    if m >= SAFE_MIN:
+        return ("ok", "Saldo cukup, lampu aman dipakai.", f"lebih dari {SAFE_MIN:.0f} menit")
+    minutes = max(1, round(m))
+    if m >= URGENT_MIN:
+        return ("warn", f"Pemakaian listrik cukup tinggi. Saldo diperkirakan habis sekitar {minutes} menit lagi.",
+                f"sekitar {minutes} menit")
+    return ("alert", f"Saldo hampir habis, sekitar {minutes} menit lagi. "
+                     "Matikan lampu yang tidak dipakai atau lakukan top-up.", f"sekitar {minutes} menit")
+
+
+# ---------- Tampilan ----------
 
 def num(value: Optional[float], digits: int = 1) -> str:
-    """Angka tanpa satuan, atau '—' bila kosong."""
     return "—" if value is None else f"{value:.{digits}f}"
 
 
 def cutoff_caption(c: Optional[dict]) -> Optional[Tuple[str, str]]:
-    """(status, teks) untuk perintah cut-off terakhir sebuah node, atau None bila tidak ada."""
     if not c or c["status"] not in CUTOFF_LABELS:
         return None
     extra = []
@@ -171,38 +197,28 @@ def cutoff_caption(c: Optional[dict]) -> Optional[Tuple[str, str]]:
     return c["status"], text
 
 
-# ---------- Tampilan ----------
-
-def connection_pill(d: dict) -> str:
+def connection_html(d: dict) -> str:
     if d["age_s"] is None:
-        return '<span class="pill down">🔴 Belum pernah mengirim data</span>'
+        return '<span class="conn"><i class="dot down"></i>Belum pernah mengirim data</span>'
     if d["online"]:
-        return f'<span class="pill up">🟢 Online · data {d["age_s"]:.0f} detik lalu</span>'
-    return f'<span class="pill down">🔴 Offline · data terakhir {d["age_s"]:.0f} detik lalu</span>'
-
-
-def lamp_block(relay_on: Optional[bool]) -> str:
-    if relay_on is None:
-        val = '<div class="lamp-val unk">tidak diketahui</div>'
-    else:
-        val = f'<div class="lamp-val">{"ON" if relay_on else "OFF"}</div>'
-    return f'<div class="lamp"><div class="bulb">💡</div><div><div class="lbl">Lampu</div>{val}</div></div>'
+        return f'<span class="conn"><i class="dot up"></i>Online, data {d["age_s"]:.0f} detik lalu</span>'
+    return f'<span class="conn"><i class="dot down"></i>Offline, data terakhir {d["age_s"]:.0f} detik lalu</span>'
 
 
 def node_card_html(d: dict, lockout: bool = False) -> str:
     label = esc(NODE_LABELS.get(d["device_id"], d["device_id"]))
-    state_cls = "is-on" if d["relay_on"] else ("is-offline" if not d["online"] else "is-off")
-
-    power = num(d["power_w"]) if d["online"] else "—"
-    power_html = f'{power}<small>W</small>' if power != "—" else "—"
+    if d["relay_on"] is None:
+        lamp = '<div class="lamp-val unk">tidak diketahui</div>'
+    else:
+        lamp = f'<div class="lamp-val{" on" if d["relay_on"] else ""}">{"ON" if d["relay_on"] else "OFF"}</div>'
+    power = f'{num(d["power_w"])}<small>W</small>' if d["online"] and d["power_w"] is not None else "—"
 
     parts = [
-        f'<div class="node {state_cls}">',
-        f'<div class="node-head"><div class="node-name">{label}</div>{connection_pill(d)}</div>',
-        f'<div class="node-main">{lamp_block(d["relay_on"])}',
-        f'<div><div class="lbl">Daya</div><div class="power-val">{power_html}</div></div></div>',
+        '<div class="node">',
+        f'<div class="node-head"><div class="node-name">{label}</div>{connection_html(d)}</div>',
+        f'<div class="node-main"><div><div class="lbl">Lampu</div>{lamp}</div>',
+        f'<div><div class="lbl">Daya</div><div class="power">{power}</div></div></div>',
     ]
-
     m = d.get("measurements")
     if d["online"] and d["sensor_ok"] and m:
         tiles = [(num(m.get("voltage")), "V"), (num(m.get("current"), 3), "A"),
@@ -210,59 +226,65 @@ def node_card_html(d: dict, lockout: bool = False) -> str:
         parts.append('<div class="meas">' + "".join(f'<div class="tile"><b>{v}</b><span>{u}</span></div>'
                                                     for v, u in tiles) + '</div>')
         parts.append(f'<div class="note">register energi {num(m.get("energy_wh"), 0)} Wh</div>')
-
     parts.append(f'<div class="note strong">Energi terpakai: {d.get("consumed_wh", 0.0):.3f} Wh</div>')
-
     if d["sensor_ok"] is False:
-        parts.append('<div class="chip bad">⚠️ Sensor gagal dibaca, daya tidak dihitung</div>')
-
-    if lockout:   # status cut-off hanya relevan selama lockout aktif
+        parts.append('<div class="chip bad">Sensor gagal dibaca, daya tidak dihitung</div>')
+    if lockout:
         cut = cutoff_caption(d.get("cutoff"))
         if cut:
             bad = " bad" if cut[0] in ("failed", "timeout") else ""
-            parts.append(f'<div class="chip{bad}">Cut-off: {esc(cut[1])}</div>')
-
+            parts.append(f'<div class="chip{bad}">{esc(cut[1])}</div>')
     parts.append('</div>')
     return "".join(parts)
 
 
-def balance_html(state: dict) -> str:
-    ref = state["reference_wh"] or 0
-    bal = state["balance_wh"]
-    ratio = max(0.0, min(1.0, bal / ref)) if ref > 0 else 0.0
-
-    if state["lockout"]:
-        tone = "lock"
-    elif ref > 0 and ratio <= LOW_BALANCE_RATIO:
-        tone = "low"
-    else:
-        tone = "ok"
-
-    deg = ratio * 360
-    ring_bg = f"conic-gradient(var(--c) 0deg {deg:.1f}deg, rgba(255,255,255,.09) {deg:.1f}deg 360deg)"
-    stats = [("Energi terpakai", f'{state.get("consumed_wh", 0.0):.3f}<small>Wh</small>'),
-             ("Daya total", f'{num(state["total_power_w"])}<small>W</small>' if state["total_power_w"] is not None else "—"),
-             ("Kuota acuan", f"{ref:.2f}<small>Wh</small>")]
-    return (
-        f'<div class="hero {tone}">'
-        f'<div class="ring" style="background:{ring_bg}"><div class="ring-in">'
-        f'<div class="ring-lbl">Saldo</div><div class="ring-val">{bal:.3f}</div><div class="ring-unit">Wh</div>'
-        f'</div></div>'
-        f'<div class="hero-body"><div class="hero-title">Sisa {ratio * 100:.0f}% dari kuota acuan</div>'
-        f'<div class="stats">' + "".join(
-            f'<div class="stat"><div class="stat-lbl">{k}</div><div class="stat-val">{v}</div></div>'
-            for k, v in stats) + '</div></div></div>'
-    )
+def meter_html(state: dict, tone: str, remaining: str) -> str:
+    cls = "saldo-lock" if tone == "lock" else ("saldo-low" if tone in ("alert",) else "")
+    power = state["total_power_w"]
+    power_txt = f'{power:.1f}<small>W</small>' if power is not None else "—"
+    return (f'<div class="meter {cls}">'
+            f'<div><div class="lbl">Saldo</div><div class="big">{state["balance_wh"]:.3f}<small>Wh</small></div></div>'
+            f'<div><div class="lbl">Daya total</div><div class="mid">{power_txt}</div></div>'
+            f'<div><div class="lbl">Sisa waktu</div><div class="mid" style="font-size:1.15rem">{esc(remaining)}</div></div>'
+            '</div>')
 
 
-def depletion_text(minutes: Optional[float], capped: bool, cap_min: float) -> str:
-    if minutes is None:
-        return "—"
-    return f"> {cap_min:g} menit" if capped else f"{minutes:.1f} menit"
+# ---------- Grafik ----------
+
+def draw_lines(df: pd.DataFrame, colors: dict) -> None:
+    """Grafik garis dengan jam 24 jam. df: indeks waktu (Asia/Jakarta), kolom = nama garis."""
+    df = df.copy()
+    df.index = df.index.tz_convert("Asia/Jakarta").tz_localize(None)
+    long = df.reset_index().melt(id_vars=df.index.name or "index", var_name="seri", value_name="daya")
+    long = long.rename(columns={df.index.name or "index": "waktu"}).dropna()
+    chart = (alt.Chart(long).mark_line(strokeWidth=2)
+             .encode(x=alt.X("waktu:T", axis=alt.Axis(format="%H:%M", title=None)),
+                     y=alt.Y("daya:Q", title="Daya (W)"),
+                     color=alt.Color("seri:N", legend=alt.Legend(orient="bottom", title=None),
+                                     scale=alt.Scale(domain=list(colors), range=list(colors.values()))))
+             .properties(height=240))
+    st.altair_chart(chart, use_container_width=True)
+
+
+def to_series(points: list) -> pd.Series:
+    bucket = {round(t / BUCKET_S) * BUCKET_S: w for t, w in points}
+    return pd.Series(bucket, dtype=float)
+
+
+def power_chart(state: dict) -> None:
+    log = st.session_state.setdefault("pw_log", [])
+    if state.get("total_power_w") is not None:
+        log.append((time.time(), state["total_power_w"]))
+        del log[:-POWER_LOG_MAX]
+    if len(log) < 3:
+        st.caption("Grafik muncul setelah beberapa menit data terkumpul.")
+        return
+    df = pd.DataFrame({"Daya total": to_series(log)}).sort_index()
+    df.index = pd.to_datetime(df.index, unit="s", utc=True)
+    draw_lines(df, {"Daya total": "#22262e"})
 
 
 def log_prediction(p: dict) -> dict:
-    """Simpan daya aktual dan prediksi horizon PRED_CHART_H ke log sesi, lalu kembalikan log."""
     log = st.session_state.setdefault("pred_log", {"actual": [], "rf": [], "base": []})
     ts = p.get("server_ts")
     cur = (p.get("current") or {}).get("total_power_w")
@@ -278,53 +300,51 @@ def log_prediction(p: dict) -> dict:
     return log
 
 
-def prediction_chart(log: dict) -> None:
-    """Garis aktual dan prediksi diletakkan di waktu TARGET prediksi, jadi bisa dibandingkan langsung."""
-    series = {}
-    for name, key in (("Aktual", "actual"), (f"Prediksi RF ({PRED_CHART_H} dtk)", "rf"),
-                      (f"Baseline daya terakhir ({PRED_CHART_H} dtk)", "base")):
-        bucket = {}
-        for t, w in log[key]:
-            bucket[round(t / PRED_BUCKET_S) * PRED_BUCKET_S] = w
-        series[name] = pd.Series(bucket, dtype=float)
-    df = pd.DataFrame(series).sort_index()
-    if len(df) < 3:
-        st.caption("Grafik muncul setelah beberapa menit data terkumpul.")
-        return
-    df.index = pd.to_datetime(df.index, unit="s", utc=True).tz_convert("Asia/Jakarta")
-    df = df.interpolate(limit_area="inside")
-    st.line_chart(df, height=260)
-    st.caption(f"Daya total (W). Garis prediksi digeser ke waktu targetnya ({PRED_CHART_H} detik setelah dibuat), "
-               "jadi saling menimpa dengan aktual hanya setelah sekitar satu menit data. "
-               "Log hanya ada selama halaman ini terbuka.")
+def eval_section(state: dict, pred: Optional[dict]) -> None:
+    with st.expander("Evaluasi model prediksi (untuk pengembang dan penguji)"):
+        st.markdown(
+            "**Apa yang dilakukan model?** Sistem menebak daya total beberapa detik ke depan dan menghitung "
+            "kapan saldo habis. Modelnya Random Forest, dilatih dari data nyata lampu menyala dan mati. "
+            "Estimasi di banner atas memakai yang terpendek dari tebakan model dan perhitungan sederhana "
+            "(saldo dibagi daya sekarang), supaya peringatan tidak telat.")
+        table = pd.DataFrame(EVAL_ROWS, columns=["Pengukuran (makin kecil makin baik)", "Model RF",
+                                                 "Daya sekarang dianggap tetap"])
+        st.table(table.set_index(table.columns[0]))
+        st.markdown(
+            "Angka di atas dari uji offline pada data yang tidak dipakai melatih model. "
+            "**Arti hasilnya:** untuk estimasi saldo habis, model lebih tepat dari perhitungan sederhana. "
+            "Untuk tebakan daya jangka pendek, perhitungan sederhana justru lebih baik, karena saat lampu stabil "
+            "daya sekarang sudah cukup. Model tidak bisa menebak kapan lampu akan ditekan ON atau OFF, "
+            "jadi telat satu menitan saat lampu berubah.")
 
+        if state["lockout"]:
+            st.caption("Prediksi langsung tidak ditampilkan saat saldo habis.")
+            return
+        if not pred or pred.get("status") != "ok":
+            st.caption("Prediksi langsung belum tersedia. Model belum siap atau ada node yang offline.")
+            return
 
-def prediction_view() -> None:
-    p, err = fetch_predictions()
-    if err:
-        html(f'<div class="band warn">Prediksi tidak tersedia: {esc(err)}</div>')
-        return
-    if p.get("status") != "ok":
-        alasan = PRED_REASONS.get(p.get("reason"), p.get("reason") or "tidak diketahui")
-        html(f'<div class="band warn">Model prediksi belum siap: {esc(alasan)}.</div>')
-        return
+        st.markdown("**Tebakan saat ini**")
+        rows = [(f'{i["horizon_s"]} detik lagi', f'{i["rf_w"]:.1f} W', f'{i["baseline_w"]:.1f} W')
+                for i in pred["predictions"]]
+        live = pd.DataFrame(rows, columns=["Waktu ke depan", "Tebakan model", "Daya sekarang (dianggap tetap)"])
+        st.table(live.set_index("Waktu ke depan"))
 
-    st.subheader("Prediksi daya total")
-    cols = st.columns(len(p["predictions"]))
-    for col, item in zip(cols, p["predictions"]):
-        col.metric(f'{item["horizon_s"]} detik', f'{item["rf_w"]:.1f} W')
-        col.caption(f'Baseline {item["baseline_w"]:.1f} W')
-
-    d = p.get("depletion") or {}
-    cap = d.get("cap_min", 15)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Estimasi saldo habis (RF)", depletion_text(d.get("rf_min"), d.get("rf_capped", False), cap))
-    c2.metric("Estimasi saldo habis (sederhana)", depletion_text(d.get("baseline_min"), d.get("baseline_capped", False), cap))
-    c3.metric("Rata rata daya prediksi RF", f'{d.get("rf_mean_power_w", 0):.1f} W')
-    st.caption(f"Batas estimasi {cap:g} menit. Tanda > berarti saldo diperkirakan bertahan lebih lama dari batas itu. "
-               "Prediksi RF belum tentu lebih akurat dari baseline untuk horizon pendek, lihat evaluasi di laporan.")
-
-    prediction_chart(log_prediction(p))
+        log = log_prediction(pred)
+        series = {"Aktual": to_series(log["actual"]),
+                  "Tebakan model": to_series(log["rf"]),
+                  "Daya sekarang dianggap tetap": to_series(log["base"])}
+        df = pd.DataFrame(series).sort_index()
+        if len(df) < 3:
+            st.caption("Grafik muncul setelah beberapa menit data terkumpul.")
+            return
+        df.index = pd.to_datetime(df.index, unit="s", utc=True)
+        draw_lines(df.interpolate(limit_area="inside"),
+                   {"Aktual": "#22262e", "Tebakan model": "#b45309", "Daya sekarang dianggap tetap": "#8a8f98"})
+        st.caption(f"Cara membaca: setiap tebakan {PRED_CHART_H} detik ke depan digambar di waktu yang dituju, "
+                   "jadi garis tebakan bisa dibandingkan langsung dengan garis aktual. Makin berimpit, makin tepat. "
+                   "Saat lampu ditekan ON atau OFF, kedua tebakan telat sekitar satu menit. "
+                   "Log hanya ada selama halaman ini terbuka.")
 
 
 @st.fragment(run_every=REFRESH_S)
@@ -334,34 +354,35 @@ def live_view() -> None:
         st.error(err)
         return
 
-    if state["lockout"]:
-        html('<div class="band lock">🔒 LOCKOUT aktif: saldo habis, ON ditolak sampai top-up.</div>')
-    if state["partial"]:
-        html('<div class="band warn">Data parsial: ada node offline atau belum mengirim data. '
-             'Daya total hanya dari node yang online.</div>')
+    pred = None
+    if not state["lockout"]:
+        pred, _ = fetch_predictions()
 
-    ref = state["reference_wh"] or 0
-    ratio = max(0.0, min(1.0, state["balance_wh"] / ref)) if ref > 0 else 0.0
-    if not state["lockout"] and ref > 0 and ratio <= LOW_BALANCE_RATIO:
-        html('<div class="band warn">Saldo rendah (≤ 20% kuota acuan).</div>')
+    tone, sentence, remaining = status_info(state, pred)
+    html(f'<div class="status {tone}">{esc(sentence)}</div>')
+    if state["partial"] and not state["lockout"]:
+        html('<div class="note-bar">Ada lampu yang offline atau belum mengirim data, '
+             'daya total hanya dari lampu yang aktif.</div>')
 
-    html(balance_html(state))
+    html(meter_html(state, tone, remaining))
     html('<div class="nodes">' + "".join(node_card_html(d, state["lockout"]) for d in state["devices"]) + '</div>')
 
-    prediction_view()
+    st.subheader("Daya total, 10 menit terakhir")
+    power_chart(state)
+    eval_section(state, pred)
 
     foot = []
     if state["overshoot_wh"]:
-        foot.append(f'Overshoot tercatat: {state["overshoot_wh"]:.4f} Wh')
-    foot.append(f"Diperbarui tiap {REFRESH_S} detik · backend {esc(API_URL)}")
+        foot.append(f'Kelebihan pemakaian saat pemutusan: {state["overshoot_wh"]:.4f} Wh')
+    foot.append(f"Diperbarui tiap {REFRESH_S} detik")
     html('<div class="foot">' + "<br>".join(foot) + '</div>')
 
 
 def topup_panel() -> None:
     """Form top-up di sidebar (di luar fragment, supaya tidak ikut ter-refresh tiap 5 detik)."""
     with st.sidebar:
-        html('<div class="side-brand"><i>💡</i>SELA</div>')
-        st.subheader("Top-up saldo")
+        html('<div class="side-brand">SELA</div>')
+        st.subheader("Isi saldo")
         with st.form("topup_form"):
             amount = st.number_input("Jumlah (Wh)", min_value=0.1, max_value=TOPUP_MAX_WH,
                                      value=TOPUP_DEFAULT_WH, step=0.5)
@@ -372,7 +393,7 @@ def topup_panel() -> None:
                 st.error(err)
             else:
                 st.success(f"Top-up {amount:g} Wh berhasil. Saldo {new_state['balance_wh']:.3f} Wh.")
-        st.caption("Top-up melepas lockout, tetapi kedua lampu tetap OFF sampai ada perintah ON baru (Sinric).")
+        st.caption("Top-up membuka kunci saldo, tetapi lampu tetap mati sampai ada perintah ON baru lewat Sinric.")
 
 
 def main() -> None:

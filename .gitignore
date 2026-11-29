@@ -230,3 +230,5 @@ data/raw/
 *.db-wal
 *.db-shm
 .venv/
+ml/results/*
+!ml/results/real_2wh15/

@@ -1,0 +1,25 @@
+{
+ "data": [
+  "ml/data/real_20261127T034242Z.csv"
+ ],
+ "source": "real",
+ "train": "s1,s2b",
+ "test": "s3",
+ "test_frac": null,
+ "horizons": [
+  1,
+  6,
+  12,
+  36
+ ],
+ "window": 12,
+ "balance_wh": 2.0,
+ "cap_min": 15.0,
+ "target": "delta",
+ "seed": 42,
+ "tag": "real_2wh15",
+ "out_dir": "/Users/mohammadzaki/Desktop/TEMP/SELA-PROJECT/ml/results",
+ "save_model": "backend/data/model_rf_total.joblib",
+ "save_variant": "rf_total",
+ "cap_steps": 180
+}

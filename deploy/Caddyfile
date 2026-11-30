@@ -1,0 +1,5 @@
+# Alamat dibaca dari SITE_ADDRESS di docker-compose.yml.
+# HTTPS dan sertifikat diurus Caddy otomatis; WebSocket Streamlit ikut diteruskan.
+{$SITE_ADDRESS:3-25-30-65.sslip.io} {
+	reverse_proxy dashboard:8501
+}

@@ -7,6 +7,9 @@ Tema: .streamlit/config.toml dan style.css.
 import hmac
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from html import escape as esc
 from pathlib import Path
 from typing import Optional, Tuple
@@ -81,7 +84,8 @@ def brand_header(state: Optional[dict] = None) -> None:
         up = sum(1 for d in devs if d["online"])
         cls = "up" if up == len(devs) else "down"
         meta = ('<div class="hd-meta"><div class="lbl">Koneksi</div>'
-                f'<div class="hd-conn"><i class="dot {cls}"></i>{up} dari {len(devs)} lampu online</div></div>')
+                f'<div class="hd-conn"><i class="dot {cls}"></i>{up} dari {len(devs)} lampu online</div>'
+                f'<div class="hd-time">Data pukul {datetime.fromtimestamp(state["server_ts"], ZoneInfo("Asia/Jakarta")):%H:%M:%S}</div></div>')
     html('<div class="hd"><div><div class="hd-name">S.E.L.A</div>'
          f'<div class="hd-sub">Smart Energy and Light Automation</div></div>{meta}</div>')
 
@@ -381,15 +385,17 @@ def eval_section(state: dict, pred: Optional[dict]) -> None:
 
 @st.fragment(run_every=REFRESH_S)
 def live_view() -> None:
-    state, err = fetch_state()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_state, f_pred = ex.submit(fetch_state), ex.submit(fetch_predictions)
+        state, err = f_state.result()
+        pred, _ = f_pred.result()
     brand_header(None if err else state)
     if err:
         st.error(err)
         return
 
-    pred = None
-    if not state["lockout"]:
-        pred, _ = fetch_predictions()
+    if state["lockout"]:
+        pred = None
 
     tone, sentence, remaining, minutes = status_info(state, pred)
     html(f'<div class="status {tone}"><div class="st-tag">{STATUS_LABELS[tone]}</div>'

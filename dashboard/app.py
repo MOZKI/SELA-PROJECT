@@ -338,11 +338,27 @@ def eval_section(state: dict, pred: Optional[dict]) -> None:
             "Model **tidak** tahu kapan lampu akan ditekan ON atau OFF, jadi yang ditebak hanya pola "
             "rata rata, bukan perilaku pengguna.")
         st.markdown(
-            "**Data yang dipakai untuk melatih dan menguji model:**\n"
-            "- Sumber: sensor PZEM yang mengukur dua bohlam sungguhan, dibaca tiap 5 detik.\n"
-            "- Lampu berubah ON/OFF lewat skenario otomatis yang meniru pola harian dipercepat, bukan kebiasaan manusia.\n"
-            "- Ada 3 sesi, masing masing 2 jam. Sesi 1 dan 2b untuk melatih, sesi 3 untuk menguji. "
-            "Totalnya sekitar 8.600 baris data.")
+            "**Data yang dipakai:** sensor PZEM mengukur dua bohlam sungguhan (Node A sekitar 5 W, "
+            "Node B sekitar 19 W), dibaca tiap 5 detik. Data dikumpulkan dalam 3 sesi uji skenario.")
+        st.markdown(
+            "| Sesi | Dipakai untuk | Durasi | Baris data | Kejadian ON/OFF |\n"
+            "|---|---|---|---|---|\n"
+            "| s1 | Latih | 120 menit | 2.882 | 28 |\n"
+            "| s2b | Latih | 120 menit | 2.881 | 38 |\n"
+            "| s3 | Uji | 120 menit | 2.874 | 35 |\n"
+            "| **Total** | | **360 menit** | **8.637** | **101** |")
+        st.caption("Baris data = hasil baca dua node. Kejadian ON/OFF = berapa kali lampu berganti status. "
+                   "Setelah titik waktu yang datanya bolong dibuang, tersisa 2.753 titik untuk latih dan 1.374 titik untuk uji.")
+        st.markdown(
+            "**Cara uji skenario:**\n"
+            "1. Satu hari dipercepat menjadi 30 menit, jadi 1 jam simulasi = 75 detik nyata. "
+            "Satu sesi = 4 hari simulasi = 2 jam, termasuk hari akhir pekan.\n"
+            "2. Tiap 75 detik, program memutuskan secara acak apakah status lampu tetap atau berubah. "
+            "Keputusannya mengikuti kebiasaan pemakaian per jam: dini hari hampir selalu mati, "
+            "pagi dan malam lebih sering menyala, siang hari kerja jarang menyala.\n"
+            "3. Perintah ON/OFF dikirim otomatis ke lampu lewat Sinric Pro. Daya yang tercatat adalah hasil ukur "
+            "sensor, bukan angka buatan.\n"
+            "4. Sesi 1 dan 2b untuk melatih model, sesi 3 untuk menguji.")
         st.markdown(
             "**Batasan:** data latih berasal dari skenario lampu yang berganti tiap beberapa menit dengan "
             "jumlah kejadian ON/OFF yang sedikit. Hasilnya belum tentu berlaku untuk pemakaian rumah tangga nyata.")

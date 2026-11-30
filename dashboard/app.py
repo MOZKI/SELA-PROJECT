@@ -58,10 +58,11 @@ NODE_LABELS = {
 }
 
 # Hasil uji offline pada data sesi s3 (saldo 2 Wh, batas 15 menit). Perbarui bila model dilatih ulang.
+# Kolom: Random Forest, hitungan sederhana (saldo dibagi daya sekarang / daya dianggap tetap), tebakan tetap 15 menit.
 EVAL_ROWS = [
-    ("Estimasi saldo habis (rata rata meleset, menit)", "2,27", "4,17"),
-    ("Tebakan daya 60 detik ke depan (rata rata meleset, W)", "5,16", "3,99"),
-    ("Tebakan daya 180 detik ke depan (rata rata meleset, W)", "8,08", "8,82"),
+    ("Estimasi saldo habis (rata rata meleset, menit)", "2,27", "4,17", "2,68"),
+    ("Tebakan daya 60 detik ke depan (rata rata meleset, W)", "5,16", "3,99", "-"),
+    ("Tebakan daya 180 detik ke depan (rata rata meleset, W)", "8,08", "8,82", "-"),
 ]
 
 st.set_page_config(page_title="S.E.L.A", page_icon=None, layout="wide", initial_sidebar_state="expanded")
@@ -339,46 +340,52 @@ def log_prediction(p: dict) -> dict:
 def eval_section(state: dict, pred: Optional[dict]) -> None:
     with st.expander("Evaluasi model prediksi (untuk pengembang dan penguji)"):
         st.markdown(
-            "**Apa yang dilakukan model?** Sistem menebak daya total beberapa detik ke depan dan menghitung "
-            "kapan saldo habis. Modelnya Random Forest, dilatih dari data nyata lampu menyala dan mati. "
-            "Estimasi di banner atas memakai yang terpendek dari tebakan model dan perhitungan sederhana "
-            "(saldo dibagi daya sekarang), supaya peringatan tidak telat.")
-        table = pd.DataFrame(EVAL_ROWS, columns=["Pengukuran (makin kecil makin baik)", "Model RF",
-                                                 "Daya sekarang dianggap tetap"])
+            "**Apa yang dilakukan model?** Random Forest dilatih dari data nyata lampu menyala dan mati. "
+            "Dari pola daya beberapa menit terakhir, model menebak daya rata rata beberapa detik sampai "
+            "beberapa menit ke depan, lalu dipakai untuk menghitung kapan saldo habis. "
+            "Model **tidak** tahu kapan lampu akan ditekan ON atau OFF, jadi yang ditebak hanya pola "
+            "rata rata, bukan perilaku pengguna.")
+        st.markdown(
+            "**Dari mana banner di atas?** Tulisan seperti \"Semua lampu mati\" berasal dari status relay "
+            "(aturan biasa, bukan ML). Sisa waktu diambil dari yang terpendek antara estimasi model dan "
+            "hitungan sederhana (saldo dibagi daya sekarang), lalu nadanya (aman, menipis, hampir habis) "
+            "ditentukan ambang 15 dan 5 menit. Pada data uji, banner sama dengan hitungan sederhana di sekitar "
+            "95% pembaruan, jadi pengaruh model pada banner kecil.")
+        table = pd.DataFrame(EVAL_ROWS, columns=["Pengukuran (makin kecil makin baik)", "Random Forest",
+                                                 "Hitungan sederhana", "Tebakan tetap 15 menit"])
         st.table(table.set_index(table.columns[0]))
         st.markdown(
-            "Angka di atas dari uji offline pada data yang tidak dipakai melatih model. "
-            "**Arti hasilnya:** untuk estimasi saldo habis, model lebih tepat dari perhitungan sederhana. "
-            "Untuk tebakan daya jangka pendek, perhitungan sederhana justru lebih baik, karena saat lampu stabil "
-            "daya sekarang sudah cukup. Model tidak bisa menebak kapan lampu akan ditekan ON atau OFF, "
-            "jadi telat satu menitan saat lampu berubah.")
+            "Angka di atas dari uji offline pada satu sesi yang tidak dipakai melatih model. "
+            "**Arti hasilnya:**\n"
+            "- Estimasi saldo habis: model lebih baik dari hitungan sederhana. Tetapi selisihnya dengan "
+            "tebakan tetap 15 menit kecil dan belum bisa dipastikan nyata (selang kepercayaan 95% mencakup nol).\n"
+            "- Daya 60 detik: hitungan sederhana lebih baik, karena saat lampu stabil daya sekarang sudah cukup.\n"
+            "- Daya 180 detik: model sedikit lebih baik, tetapi selisihnya belum bisa dipastikan nyata.\n\n"
+            "**Batasan:** data latih berasal dari skenario lampu yang berganti tiap beberapa menit dengan "
+            "jumlah kejadian ON/OFF yang sedikit. Hasilnya belum tentu berlaku untuk pemakaian rumah tangga nyata.")
 
         if state["lockout"]:
-            st.caption("Prediksi langsung tidak ditampilkan saat saldo habis.")
+            st.caption("Grafik prediksi tidak ditampilkan saat saldo habis.")
             return
         if not pred or pred.get("status") != "ok":
-            st.caption("Prediksi langsung belum tersedia. Model belum siap atau ada node yang offline.")
+            st.caption("Grafik prediksi belum tersedia. Model belum siap atau ada node yang offline.")
             return
 
-        st.markdown("**Tebakan saat ini**")
-        rows = [(f'{i["horizon_s"]} detik lagi', f'{i["rf_w"]:.1f} W', f'{i["baseline_w"]:.1f} W')
-                for i in pred["predictions"]]
-        live = pd.DataFrame(rows, columns=["Waktu ke depan", "Tebakan model", "Daya sekarang (dianggap tetap)"])
-        st.table(live.set_index("Waktu ke depan"))
-
+        st.markdown("**Tebakan model dibanding daya sebenarnya**")
         log = log_prediction(pred)
         series = {"Aktual": to_series(log["actual"]),
                   "Tebakan model": to_series(log["rf"]),
-                  "Daya sekarang dianggap tetap": to_series(log["base"])}
+                  "Daya dianggap tetap": to_series(log["base"])}
         df = pd.DataFrame(series).sort_index()
         if len(df) < 3:
             st.caption("Grafik muncul setelah beberapa menit data terkumpul.")
             return
         df.index = pd.to_datetime(df.index, unit="s", utc=True)
         draw_lines(df.interpolate(limit_area="inside"),
-                   {"Aktual": "#22262e", "Tebakan model": "#b45309", "Daya sekarang dianggap tetap": "#8a8f98"})
+                   {"Aktual": "#22262e", "Tebakan model": "#b45309", "Daya dianggap tetap": "#8a8f98"})
         st.caption(f"Cara membaca: setiap tebakan {PRED_CHART_H} detik ke depan digambar di waktu yang dituju, "
-                   "jadi garis tebakan bisa dibandingkan langsung dengan garis aktual. Makin berimpit, makin tepat. "
+                   "jadi bisa dibandingkan langsung dengan garis aktual. Saat lampu stabil, garis abu abu "
+                   "berimpit dengan aktual, sedangkan garis tebakan model bergoyang karena menebak rata rata. "
                    "Saat lampu ditekan ON atau OFF, kedua tebakan telat sekitar satu menit. "
                    "Log hanya ada selama halaman ini terbuka.")
 

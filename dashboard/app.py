@@ -57,14 +57,6 @@ NODE_LABELS = {
     "sela-node-b": "Lampu B (20 W)",
 }
 
-# Hasil uji offline pada data sesi s3 (saldo 2 Wh, batas 15 menit). Perbarui bila model dilatih ulang.
-# Kolom: Random Forest, hitungan sederhana (saldo dibagi daya sekarang / daya dianggap tetap), tebakan tetap 15 menit.
-EVAL_ROWS = [
-    ("Estimasi saldo habis (rata rata meleset, menit)", "2,27", "4,17", "2,68"),
-    ("Tebakan daya 60 detik ke depan (rata rata meleset, W)", "5,16", "3,99", "-"),
-    ("Tebakan daya 180 detik ke depan (rata rata meleset, W)", "8,08", "8,82", "-"),
-]
-
 st.set_page_config(page_title="S.E.L.A", page_icon=None, layout="wide", initial_sidebar_state="expanded")
 
 
@@ -346,21 +338,6 @@ def eval_section(state: dict, pred: Optional[dict]) -> None:
             "Model **tidak** tahu kapan lampu akan ditekan ON atau OFF, jadi yang ditebak hanya pola "
             "rata rata, bukan perilaku pengguna.")
         st.markdown(
-            "**Dari mana banner di atas?** Tulisan seperti \"Semua lampu mati\" berasal dari status relay "
-            "(aturan biasa, bukan ML). Sisa waktu diambil dari yang terpendek antara estimasi model dan "
-            "hitungan sederhana (saldo dibagi daya sekarang), lalu nadanya (aman, menipis, hampir habis) "
-            "ditentukan ambang 15 dan 5 menit. Pada data uji, banner sama dengan hitungan sederhana di sekitar "
-            "95% pembaruan, jadi pengaruh model pada banner kecil.")
-        table = pd.DataFrame(EVAL_ROWS, columns=["Pengukuran (makin kecil makin baik)", "Random Forest",
-                                                 "Hitungan sederhana", "Tebakan tetap 15 menit"])
-        st.table(table.set_index(table.columns[0]))
-        st.markdown(
-            "Angka di atas dari uji offline pada satu sesi yang tidak dipakai melatih model. "
-            "**Arti hasilnya:**\n"
-            "- Estimasi saldo habis: model lebih baik dari hitungan sederhana. Tetapi selisihnya dengan "
-            "tebakan tetap 15 menit kecil dan belum bisa dipastikan nyata (selang kepercayaan 95% mencakup nol).\n"
-            "- Daya 60 detik: hitungan sederhana lebih baik, karena saat lampu stabil daya sekarang sudah cukup.\n"
-            "- Daya 180 detik: model sedikit lebih baik, tetapi selisihnya belum bisa dipastikan nyata.\n\n"
             "**Batasan:** data latih berasal dari skenario lampu yang berganti tiap beberapa menit dengan "
             "jumlah kejadian ON/OFF yang sedikit. Hasilnya belum tentu berlaku untuk pemakaian rumah tangga nyata.")
 

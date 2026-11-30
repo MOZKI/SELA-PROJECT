@@ -338,6 +338,12 @@ def eval_section(state: dict, pred: Optional[dict]) -> None:
             "Model **tidak** tahu kapan lampu akan ditekan ON atau OFF, jadi yang ditebak hanya pola "
             "rata rata, bukan perilaku pengguna.")
         st.markdown(
+            "**Data yang dipakai untuk melatih dan menguji model:**\n"
+            "- Sumber: sensor PZEM yang mengukur dua bohlam sungguhan, dibaca tiap 5 detik.\n"
+            "- Lampu berubah ON/OFF lewat skenario otomatis yang meniru pola harian dipercepat, bukan kebiasaan manusia.\n"
+            "- Ada 3 sesi, masing masing 2 jam. Sesi 1 dan 2b untuk melatih, sesi 3 untuk menguji. "
+            "Totalnya sekitar 8.600 baris data.")
+        st.markdown(
             "**Batasan:** data latih berasal dari skenario lampu yang berganti tiap beberapa menit dengan "
             "jumlah kejadian ON/OFF yang sedikit. Hasilnya belum tentu berlaku untuk pemakaian rumah tangga nyata.")
 

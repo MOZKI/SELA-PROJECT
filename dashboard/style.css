@@ -452,3 +452,16 @@ footer,
     padding: 14px;
   }
 }
+
+/* jangan memudarkan tampilan saat refresh; kesegaran data dilihat dari jam di header */
+[data-stale="true"],
+[data-stale="true"] * {
+  opacity: 1 !important;
+  transition: none !important;
+}
+.hd-time {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-top: 4px;
+}

@@ -1,0 +1,36 @@
+# Dashboard S.E.L.A + Caddy (HTTPS). Terpisah dari backend/docker-compose.yml.
+# Jalankan dari folder ini:  docker compose up -d --build
+# Matikan (kembali seperti semula):  docker compose down
+services:
+  dashboard:
+    build:
+      context: ../dashboard
+    env_file:
+      - ../dashboard/.env # berisi SELA_API_KEY dan DASHBOARD_PASSWORD
+    environment:
+      # Backend berjalan di server yang sama (port 8000 dibuka oleh backend/docker-compose.yml)
+      SELA_API_URL: http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8501" # hanya bisa diakses Caddy, tidak dibuka ke internet
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: 3-25-30-65.sslip.io
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # menyimpan sertifikat HTTPS
+      - caddy_config:/config
+    depends_on:
+      - dashboard
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

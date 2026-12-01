@@ -1,7 +1,7 @@
 #pragma once
 // Satu basis kode untuk dua node. Pilih SATU sebelum flash.
-//#define NODE_A
- #define NODE_B
+#define NODE_A
+// #define NODE_B
 
 #ifdef NODE_A
   #define DEVICE_ID        "sela-node-a"
